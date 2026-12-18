@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, RandomSampler
 
 from dataset import ManifestDataset
 from model import SmallViT
+from optimizers import build_optimizers, method_config
 from preprocessing import preprocess
 from save_initial_state import EXPECTED_GPU, EXPECTED_HASH, EXPECTED_TORCH, parameter_hash
 
@@ -25,9 +26,6 @@ WARMUP_EPOCHS = 5
 MIN_LR_RATIO = 0.01
 CLIP_NORM = 1.0
 LOG_EVERY = 25
-SGD_LR = 0.1
-SGD_WEIGHT_DECAY = 0.0001
-SGD_MOMENTUM = 0.9
 
 
 def lr_scale(step, steps_per_epoch, epochs, warmup_epochs, min_lr_ratio):
@@ -45,27 +43,6 @@ def lr_scale(step, steps_per_epoch, epochs, warmup_epochs, min_lr_ratio):
 def synchronize():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
-
-
-def build_sgd(model):
-    decay, plain = [], []
-    for parameter in model.parameters():
-        (decay if parameter.ndim >= 2 else plain).append(parameter)
-    optimizer = torch.optim.SGD(
-        [
-            {"params": decay, "weight_decay": SGD_WEIGHT_DECAY, "base_lr": SGD_LR},
-            {"params": plain, "weight_decay": 0.0, "base_lr": SGD_LR},
-        ],
-        lr=SGD_LR,
-        momentum=SGD_MOMENTUM,
-        nesterov=True,
-    )
-    return optimizer
-
-
-def apply_scale(optimizer, scale):
-    for group in optimizer.param_groups:
-        group["lr"] = group["base_lr"] * scale
 
 
 def batch_metrics(logits, labels, loss):
@@ -106,7 +83,7 @@ def evaluate(model, loader, device, max_batches):
     }
 
 
-def run_epoch(model, loader, optimizer, device, epoch, steps_per_epoch, global_offset, max_steps, step_log):
+def run_epoch(model, loader, bundle, device, epoch, steps_per_epoch, global_offset, max_steps, step_log):
     model.train()
     generator = torch.Generator(device=device)
     generator.manual_seed(BASE_SEED + 2000 + epoch)
@@ -121,17 +98,17 @@ def run_epoch(model, loader, optimizer, device, epoch, steps_per_epoch, global_o
             print(f"train step {index + 1}/{max_steps}", flush=True)
         step = global_offset + index
         scale = lr_scale(step, steps_per_epoch, EPOCHS, WARMUP_EPOCHS, MIN_LR_RATIO)
-        apply_scale(optimizer, scale)
+        bundle.apply_scale(scale)
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
+        bundle.zero_grad()
         images = preprocess(images, training=True, generator=generator)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             logits = model(images)
             loss = nn.functional.cross_entropy(logits, labels)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), CLIP_NORM)
-        optimizer.step()
+        bundle.step()
         weighted_loss, correct, count = batch_metrics(logits, labels, loss)
         totals[0] += weighted_loss
         totals[1] += correct
@@ -146,7 +123,7 @@ def run_epoch(model, loader, optimizer, device, epoch, steps_per_epoch, global_o
                 "global_step": step + 1,
                 "train_loss": loss.detach().float().item(),
                 "grad_norm": float(grad_norm),
-                "lr": optimizer.param_groups[0]["lr"],
+                **bundle.logged_lrs(),
                 "seconds_from_epoch_start": time.perf_counter() - started,
             }) + "\n")
             step_log.flush()
@@ -171,6 +148,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-eval-batches", type=int, default=None)
+    parser.add_argument("--method", choices=("sgd_momentum", "adam", "adamw", "muon_aux_adamw"), default="sgd_momentum")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("没有 CUDA。没有开始训练。")
@@ -197,7 +175,7 @@ def main():
 
     device = torch.device("cuda")
     model.to(device)
-    optimizer = build_sgd(model)
+    bundle = build_optimizers(args.method, model)
     train_set = ManifestDataset(args.data, args.train_jsonl)
     val_set = ManifestDataset(args.data, args.val_jsonl)
     steps_per_epoch = math.ceil(len(train_set) / TRAIN_BATCH)
@@ -209,7 +187,8 @@ def main():
     except (OSError, subprocess.CalledProcessError):
         commit = None
     config = {
-        "method": "sgd_momentum",
+        "method": args.method,
+        **method_config(args.method),
         "code_check": code_check,
         "baseline": False,
         "init": str(args.init),
@@ -232,10 +211,6 @@ def main():
         "num_workers": 0,
         "clip_norm": CLIP_NORM,
         "loss": "cross-entropy, no label smoothing",
-        "lr": SGD_LR,
-        "weight_decay": SGD_WEIGHT_DECAY,
-        "momentum": SGD_MOMENTUM,
-        "nesterov": True,
         "decay_rule": "ndim>=2 uses weight decay; vectors and scalars use 0",
         "tf32_matmul": False,
         "tf32_cudnn": True,
@@ -266,7 +241,7 @@ def main():
                 drop_last=False,
             )
             train_result = run_epoch(
-                model, train_loader, optimizer, device, epoch, steps_per_epoch,
+                model, train_loader, bundle, device, epoch, steps_per_epoch,
                 epoch * steps_per_epoch, args.max_steps, step_log,
             )
             val_loader = DataLoader(
