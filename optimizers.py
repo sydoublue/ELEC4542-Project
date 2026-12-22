@@ -175,7 +175,7 @@ def check_muon_partition(model):
     }
 
 
-def build_optimizers(method, model):
+def build_optimizers(method, model, ns_steps=MUON_NS_STEPS):
     if method == "sgd_momentum":
         return OptimizerBundle([torch.optim.SGD(
             decay_groups(model.parameters(), SGD_WEIGHT_DECAY, SGD_LR),
@@ -205,7 +205,7 @@ def build_optimizers(method, model):
             lr=MUON_LR,
             weight_decay=MUON_WEIGHT_DECAY,
             momentum=MUON_MOMENTUM,
-            ns_steps=MUON_NS_STEPS,
+            ns_steps=ns_steps,
             nesterov=True,
         )
         auxiliary_optimizer = torch.optim.AdamW(
@@ -218,7 +218,7 @@ def build_optimizers(method, model):
     raise ValueError(f"未知优化器 {method}")
 
 
-def method_config(method):
+def method_config(method, ns_steps=MUON_NS_STEPS):
     if method == "sgd_momentum":
         return {"lr": SGD_LR, "weight_decay": SGD_WEIGHT_DECAY, "momentum": SGD_MOMENTUM, "nesterov": True, "decay": "coupled L2"}
     if method == "adam":
@@ -234,7 +234,7 @@ def method_config(method):
             "eps": ADAM_EPS,
             "momentum": MUON_MOMENTUM,
             "nesterov": True,
-            "ns_steps": MUON_NS_STEPS,
+            "ns_steps": ns_steps,
             "ns_coefficients": [3.4445, -4.7750, 2.0315],
             "orthogonalization": "bfloat16",
             "normalization_eps": 1e-7,

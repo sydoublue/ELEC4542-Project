@@ -149,7 +149,13 @@ def main():
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-eval-batches", type=int, default=None)
     parser.add_argument("--method", choices=("sgd_momentum", "adam", "adamw", "muon_aux_adamw"), default="sgd_momentum")
+    parser.add_argument("--ns-steps", type=int, default=5)
+    parser.add_argument("--extra", action="store_true")
     args = parser.parse_args()
+    if args.ns_steps < 1:
+        raise SystemExit("Newton-Schulz 次数必须至少为 1。没有开始训练。")
+    if args.ns_steps != 5 and args.method != "muon_aux_adamw":
+        raise SystemExit("只有 Muon 实验可以改 Newton-Schulz 次数。没有开始训练。")
     if not torch.cuda.is_available():
         raise SystemExit("没有 CUDA。没有开始训练。")
     if torch.__version__ != EXPECTED_TORCH or torch.cuda.get_device_name(0) != EXPECTED_GPU:
@@ -175,7 +181,7 @@ def main():
 
     device = torch.device("cuda")
     model.to(device)
-    bundle = build_optimizers(args.method, model)
+    bundle = build_optimizers(args.method, model, ns_steps=args.ns_steps)
     train_set = ManifestDataset(args.data, args.train_jsonl)
     val_set = ManifestDataset(args.data, args.val_jsonl)
     steps_per_epoch = math.ceil(len(train_set) / TRAIN_BATCH)
@@ -189,6 +195,8 @@ def main():
         resume_payload = torch.load(last_path, map_location=device, weights_only=False)
         if resume_payload.get("method") != args.method:
             raise SystemExit("last.pt 的优化器和这次指定的方法不同。没有继续训练。")
+        if resume_payload.get("ns_steps", 5) != args.ns_steps:
+            raise SystemExit("last.pt 的 Newton-Schulz 次数和这次不同。没有继续训练。")
         if resume_payload.get("finished"):
             print((args.output / "selection.json").read_text())
             return
@@ -200,9 +208,10 @@ def main():
         commit = None
     config = {
         "method": args.method,
-        **method_config(args.method),
+        **method_config(args.method, ns_steps=args.ns_steps),
         "code_check": code_check,
-        "baseline": formal,
+        "baseline": formal and not args.extra,
+        "extra": args.extra,
         "development": False,
         "init": str(args.init),
         "initial_weights_sha256": digest,
@@ -301,11 +310,13 @@ def main():
                     "val_top1": val_result["top1"],
                     "model": model.state_dict(),
                     "code_check": code_check,
-                    "baseline": formal,
+                    "baseline": formal and not args.extra,
+                    "extra": args.extra,
                 }, args.output / "best.pt")
             if formal:
                 torch.save({
                     "method": args.method,
+                    "ns_steps": args.ns_steps,
                     "epoch": epoch,
                     "finished": epoch + 1 == EPOCHS,
                     "model": model.state_dict(),
@@ -325,14 +336,18 @@ def main():
                     "best_epoch": best_epoch,
                     "best_val_top1": best_top1,
                     "code_check": False,
-                    "baseline": True,
+                    "baseline": formal and not args.extra,
+                    "extra": args.extra,
+                    "ns_steps": args.ns_steps,
                 }, indent=2) + "\n")
     selection = {
         "rule": "highest validation top-1; keep the earliest epoch on a tie",
         "best_epoch": best_epoch,
         "best_val_top1": best_top1,
         "code_check": code_check,
-        "baseline": formal,
+        "baseline": formal and not args.extra,
+        "extra": args.extra,
+        "ns_steps": args.ns_steps,
     }
     (args.output / "selection.json").write_text(json.dumps(selection, indent=2) + "\n")
     print(json.dumps({"config": config, "selection": selection, "last_epoch": record}, indent=2))
