@@ -106,6 +106,15 @@ class OptimizerBundle:
             for group in optimizer.param_groups:
                 group["lr"] = group["base_lr"] * scale
 
+    def state_dict(self):
+        return [optimizer.state_dict() for optimizer in self.optimizers]
+
+    def load_state_dict(self, states):
+        if len(states) != len(self.optimizers):
+            raise ValueError("optimizer state count does not match this method")
+        for optimizer, state in zip(self.optimizers, states):
+            optimizer.load_state_dict(state)
+
     def logged_lrs(self):
         rates = {}
         for index, optimizer in enumerate(self.optimizers):

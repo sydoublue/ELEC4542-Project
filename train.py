@@ -1,4 +1,4 @@
-"""Train and evaluate SmallViT. Step 4 connects SGD+momentum only."""
+"""Train and evaluate SmallViT with one of the four optimizers."""
 import argparse
 import json
 import math
@@ -180,7 +180,19 @@ def main():
     val_set = ManifestDataset(args.data, args.val_jsonl)
     steps_per_epoch = math.ceil(len(train_set) / TRAIN_BATCH)
     code_check = args.max_steps is not None or args.max_eval_batches is not None
+    formal = not code_check
     args.output.mkdir(parents=True, exist_ok=True)
+    last_path = args.output / "last.pt"
+    start_epoch = 0
+    resume_payload = None
+    if formal and last_path.exists():
+        resume_payload = torch.load(last_path, map_location=device, weights_only=False)
+        if resume_payload.get("method") != args.method:
+            raise SystemExit("last.pt 的优化器和这次指定的方法不同。没有继续训练。")
+        if resume_payload.get("finished"):
+            print((args.output / "selection.json").read_text())
+            return
+        start_epoch = int(resume_payload["epoch"]) + 1
 
     try:
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -190,7 +202,8 @@ def main():
         "method": args.method,
         **method_config(args.method),
         "code_check": code_check,
-        "baseline": False,
+        "baseline": formal,
+        "development": False,
         "init": str(args.init),
         "initial_weights_sha256": digest,
         "parameters": sum(parameter.numel() for parameter in model.parameters()),
@@ -222,14 +235,23 @@ def main():
         "gpu": torch.cuda.get_device_name(0),
         "commit": commit,
     }
-    (args.output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    if resume_payload is None:
+        (args.output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    else:
+        model.load_state_dict(resume_payload["model"])
+        bundle.load_state_dict(resume_payload["optimizers"])
 
-    best_top1 = None
-    best_epoch = None
-    cumulative = 0.0
+    best_top1 = None if resume_payload is None else resume_payload["best_top1"]
+    best_epoch = None if resume_payload is None else resume_payload["best_epoch"]
+    cumulative = 0.0 if resume_payload is None else resume_payload["cumulative_seconds"]
     epochs_to_run = 1 if args.max_steps is not None else EPOCHS
-    with (args.output / "steps.jsonl").open("w") as step_log, (args.output / "metrics.jsonl").open("w") as metric_log:
-        for epoch in range(epochs_to_run):
+    log_mode = "a" if resume_payload is not None else "w"
+    if resume_payload is not None:
+        finished_epochs = sum(1 for line in (args.output / "metrics.jsonl").read_text().splitlines() if line.strip())
+        if finished_epochs != start_epoch:
+            raise SystemExit(f"metrics.jsonl 有 {finished_epochs} 行，但 last.pt 要从 epoch {start_epoch} 继续。没有续跑。")
+    with (args.output / "steps.jsonl").open(log_mode) as step_log, (args.output / "metrics.jsonl").open(log_mode) as metric_log:
+        for epoch in range(start_epoch, epochs_to_run):
             order = torch.Generator()
             order.manual_seed(BASE_SEED + 1000 + epoch)
             train_loader = DataLoader(
@@ -279,13 +301,38 @@ def main():
                     "val_top1": val_result["top1"],
                     "model": model.state_dict(),
                     "code_check": code_check,
+                    "baseline": formal,
                 }, args.output / "best.pt")
+            if formal:
+                torch.save({
+                    "method": args.method,
+                    "epoch": epoch,
+                    "finished": epoch + 1 == EPOCHS,
+                    "model": model.state_dict(),
+                    "optimizers": bundle.state_dict(),
+                    "best_top1": best_top1,
+                    "best_epoch": best_epoch,
+                    "cumulative_seconds": cumulative,
+                }, last_path)
+            print(
+                f"{args.method} epoch {epoch} val_top1 {val_result['top1']:.6f} "
+                f"val_error {val_result['error']:.6f} cumulative_seconds {cumulative:.1f}",
+                flush=True,
+            )
+            if formal:
+                (args.output / "selection.json").write_text(json.dumps({
+                    "rule": "highest validation top-1; keep the earliest epoch on a tie",
+                    "best_epoch": best_epoch,
+                    "best_val_top1": best_top1,
+                    "code_check": False,
+                    "baseline": True,
+                }, indent=2) + "\n")
     selection = {
         "rule": "highest validation top-1; keep the earliest epoch on a tie",
         "best_epoch": best_epoch,
         "best_val_top1": best_top1,
         "code_check": code_check,
-        "baseline": False,
+        "baseline": formal,
     }
     (args.output / "selection.json").write_text(json.dumps(selection, indent=2) + "\n")
     print(json.dumps({"config": config, "selection": selection, "last_epoch": record}, indent=2))
